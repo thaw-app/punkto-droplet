@@ -1,0 +1,10 @@
+.build/
+.swiftpm/
+.DS_Store
+shots/
+
+# Agent setup with paths on this Mac
+AGENTS.md
+CLAUDE.md
+.mcp.json
+.cursor/

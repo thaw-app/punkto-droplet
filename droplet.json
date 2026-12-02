@@ -1,0 +1,37 @@
+{
+  "id": "punkto",
+  "name": "Punkto",
+  "version": "1.0.0",
+  "summary": "Show or hide Punkto's hidden apps, or open its panel",
+  "description": "A companion for Punkto, the app that hides the menu bar apps you choose. From the shelf, its settings or a keyboard shortcut, it asks Punkto to show the apps it hid or to hide them again. It also opens the Punkto Bar or Punkto's panel, even when Punkto has no menu bar icon.\n\nPunkto does the hiding and needs macOS 27. Without it, the droplet links to its download.",
+  "category": "Productivity",
+  "kit": {
+    "abi": 1,
+    "minAPI": "1.6.0"
+  },
+  "minAppVersion": "15.3.0",
+  "capabilities": [
+    "global-shortcuts"
+  ],
+  "surfaces": [
+    "shelf-widget",
+    "settings-pane"
+  ],
+  "icon": "Punkto.icon",
+  "creator": {
+    "name": "René Jiménez",
+    "kind": "community",
+    "avatar": "Creator.png"
+  },
+  "source": {
+    "repository": "https://github.com/thaw-app/punkto-droplet",
+    "license": "GPL-3.0-only"
+  },
+  "keywords": [
+    "menu bar",
+    "hidden apps",
+    "punkto",
+    "thaw",
+    "panel"
+  ]
+}
