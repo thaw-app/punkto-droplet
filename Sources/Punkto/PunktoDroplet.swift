@@ -121,17 +121,26 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
 
     /// Sends Punkto a request. Without Punkto, opens its page instead.
     public func send(_ request: PunktoRequest) {
-        guard let host else { return }
+        guard host != nil else { return }
         refreshAvailability()
         guard availability != .notInstalled else {
             getPunkto()
             return
         }
-        if host.workspace.open(request.url) {
-            host.feedback.play(.tick)
-        } else {
-            host.log.error("Droppy refused to open \(request.url.absoluteString)")
-            host.feedback.play(.failure)
+        // Droppy's workspace service opens only http, https, mailto and file, so punkto:// goes
+        // through NSWorkspace, as the Thaw droplet does for thaw://. Punkto stays in the background.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        NSWorkspace.shared.open(request.url, configuration: configuration) { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                guard let host = self?.host else { return }
+                if let error {
+                    host.log.error("Could not open \(request.url.absoluteString): \(error.localizedDescription)")
+                    host.feedback.play(.failure)
+                } else {
+                    host.feedback.play(.tick)
+                }
+            }
         }
     }
 
@@ -190,6 +199,15 @@ private struct PunktoWidget: View {
     @ObservedObject var droplet: PunktoDroplet
     let context: ShelfWidgetContext
 
+    /// White on the notch; the system's label colours where the host asks for adaptive text.
+    private var primaryText: Color {
+        context.usesAdaptiveForegrounds ? AdaptiveColors.primaryTextAuto : AdaptiveColors.notchSurfacePrimaryText
+    }
+
+    private var secondaryText: Color {
+        context.usesAdaptiveForegrounds ? AdaptiveColors.secondaryTextAuto : AdaptiveColors.notchSurfaceSecondaryText
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.xsm) {
@@ -211,36 +229,53 @@ private struct PunktoWidget: View {
                     } label: {
                         Image(systemName: "eye")
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                    .buttonStyle(DroppyWashCircleButtonStyle(
+                        diameter: context.headerWashControlSize,
+                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                    ))
                     .help("Show or hide the hidden apps")
                     .accessibilityLabel("Show or hide the hidden apps")
                 }
             }
-            .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+            .foregroundStyle(secondaryText)
 
             Text(droplet.availability.status)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                .foregroundStyle(primaryText)
                 .lineLimit(2)
 
             Spacer(minLength: 0)
 
             if droplet.availability == .notInstalled {
                 Button("Get Punkto") { droplet.getPunkto() }
-                    .buttonStyle(DroppyAccentButtonStyle(size: .small))
+                    .buttonStyle(DroppyWashPillButtonStyle(
+                        height: context.washControlSize,
+                        tone: .accent(.accentColor),
+                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                    ))
             } else if !context.isCompact {
                 HStack(spacing: DroppySpacing.sm) {
                     Button("Show hidden apps") { droplet.send(.show) }
-                        .buttonStyle(DroppyAccentButtonStyle(size: .small))
+                        .buttonStyle(DroppyWashPillButtonStyle(
+                            height: context.washControlSize,
+                            tone: .accent(.accentColor),
+                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                        ))
                     Button("Hide them") { droplet.send(.hide) }
-                        .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                        .buttonStyle(DroppyWashPillButtonStyle(
+                            height: context.washControlSize,
+                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                        ))
                     Spacer(minLength: 0)
                     Button {
                         droplet.send(.panel)
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: 24))
+                    .buttonStyle(DroppyWashCircleButtonStyle(
+                        diameter: context.washControlSize,
+                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                    ))
                     .help("Open Punkto's panel")
                     .accessibilityLabel("Open Punkto's panel")
                 }
@@ -281,7 +316,8 @@ private struct PunktoSettings: View {
                     DropletSettingsDivider()
                     DropletControlRow(title: "Punkto needs macOS 27") {
                         Button("Get Punkto") { droplet.getPunkto() }
-                            .buttonStyle(DroppyAccentButtonStyle(size: .small))
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                     }
                 }
             }
@@ -290,9 +326,11 @@ private struct PunktoSettings: View {
                 DropletControlRow(title: "Hidden apps") {
                     HStack(spacing: DroppySpacing.sm) {
                         Button("Show") { droplet.send(.show) }
-                            .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         Button("Hide") { droplet.send(.hide) }
-                            .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                     .disabled(droplet.availability == .notInstalled)
                 }
@@ -303,9 +341,11 @@ private struct PunktoSettings: View {
                 ) {
                     HStack(spacing: DroppySpacing.sm) {
                         Button("Bar") { droplet.send(.bar) }
-                            .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         Button("Panel") { droplet.send(.panel) }
-                            .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                     .disabled(droplet.availability == .notInstalled)
                 }
