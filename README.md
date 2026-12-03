@@ -1,7 +1,7 @@
 # Punkto for Droppy
 
 A [Droppy](https://getdroppy.app) droplet that shows and hides the menu bar apps
-[Punkto](https://github.com/thaw-app/Thaw/releases) hid, and opens the Punkto Bar
+[Punkto](https://thaw.run/punkto) hid, and opens the Punkto Bar
 or Punkto's panel, from the shelf, its settings page or a keyboard shortcut. The
 panel shortcut also reaches Punkto when it has no menu bar icon.
 

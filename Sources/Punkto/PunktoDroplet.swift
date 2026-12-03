@@ -57,8 +57,8 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
 
     /// Punkto's release bundle identifier.
     nonisolated static let bundleIdentifier = "org.thaw.punkto"
-    /// Punkto's releases, with the download.
-    static let downloadPage = URL(string: "https://github.com/thaw-app/Thaw/releases")!
+    /// Punkto's page on the Thaw website, with the download.
+    static let downloadPage = URL(string: "https://thaw.run/punkto")!
     static let symbol = "smallcircle.filled.circle"
 
     @Published public private(set) var availability: PunktoAvailability = .notInstalled
