@@ -12,6 +12,14 @@ import DroppyKitHarness
 import Punkto
 
 @main
-struct PunktoHarness: DropletHarnessApp {
-    static func makeDroplet() -> any Droplet { PunktoDroplet() }
+struct PunktoHarness {
+    @MainActor
+    static func main() {
+        // No Punkto answers the harness, so a sample one does: the droplet's own requests and
+        // reply handling run, and the shots show a Punkto Bar's worth of apps.
+        let punkto = SamplePunkto()
+        let droplet = PunktoDroplet(link: punkto.link)
+        punkto.droplet = droplet
+        DropletHarness.run(droplet)
+    }
 }

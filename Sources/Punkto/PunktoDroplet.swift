@@ -2,10 +2,10 @@
 //  PunktoDroplet.swift
 //  Punkto
 //
-//  A companion for Punkto, the menu bar app: it shows and hides the apps
-//  Punkto hid, and opens the Punkto Bar or its panel, from the shelf or a shortcut.
-//  Punkto does the hiding; this droplet only sends it the punkto:// requests
-//  it already takes from any app.
+//  A companion for Punkto, the menu bar app: it lists the apps Punkto hid on the
+//  shelf and in the notch, the way the Punkto Bar does below the menu bar, shows and
+//  hides them, and opens Punkto's panel. Punkto does the hiding; this droplet only
+//  sends it the punkto:// requests it takes from any app.
 //
 
 import AppKit
@@ -60,23 +60,51 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
     /// Punkto's page on the Thaw website, with the download.
     static let downloadPage = URL(string: "https://thaw.run/punkto")!
     static let symbol = "smallcircle.filled.circle"
+    static let surfaceID: ExpandedSurfaceID = "items"
+    /// Punkto says the list changed under its own bundle identifier, so a debug build has its own name.
+    static let itemsChanged = ["org.thaw.punkto.itemsChanged", "org.thaw.punkto.debug.itemsChanged"].map { Notification.Name($0) }
+    /// The most a reply may weigh.
+    static let payloadLimit = 512 * 1024
+    public nonisolated static let replyTimeout: Duration = .seconds(5)
 
     @Published public private(set) var availability: PunktoAvailability = .notInstalled
+    @Published private(set) var items: [PunktoItem] = []
+    @Published private(set) var itemsStatus: PunktoItemsStatus = .idle
 
+    private let link: PunktoLink?
     private var host: DropletHost?
     private var observers: [NSObjectProtocol] = []
+    private var changeObservers: [NSObjectProtocol] = []
+    /// The list request still waiting for its reply.
+    private var pending: String?
+    private var timeout: Task<Void, Never>?
+    private var icons: [String: NSImage] = [:]
+
+    public init(link: PunktoLink? = nil) {
+        self.link = link
+        super.init()
+    }
 
     public func activate(host: DropletHost) throws {
         self.host = host
         refreshAvailability()
 
-        // Follow Punkto starting and quitting, so the status stays current.
+        // Follow Punkto starting and quitting, so the status and the list stay current.
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard Self.isPunkto(app?.bundleIdentifier) else { return }
-                MainActor.assumeIsolated { self?.refreshAvailability() }
+                MainActor.assumeIsolated {
+                    self?.refreshAvailability()
+                    self?.refreshItems()
+                }
+            })
+        }
+        // Punkto says when its list of hidden apps changed.
+        for name in Self.itemsChanged {
+            changeObservers.append(DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshItems() }
             })
         }
 
@@ -90,13 +118,23 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
                 self?.send(request)
             }
         }
+        host.shortcuts.register(id: "notch", title: "Show Punkto's hidden apps in the notch", defaultShortcut: nil) { [weak self] in
+            self?.showInNotch()
+        }
+        refreshItems()
     }
 
     public func deactivate() {
-        // Everything activate() started stops here. The host unregisters the shortcut.
+        // Everything activate() started stops here. The host unregisters the shortcuts.
         let center = NSWorkspace.shared.notificationCenter
         observers.forEach(center.removeObserver)
         observers = []
+        changeObservers.forEach(DistributedNotificationCenter.default().removeObserver)
+        changeObservers = []
+        timeout?.cancel()
+        timeout = nil
+        pending = nil
+        host?.notchSurface.dismissExpandedSurface(Self.surfaceID)
         host = nil
     }
 
@@ -117,7 +155,7 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
     /// Reads whether Punkto is installed and running.
     public func refreshAvailability() {
         let next: PunktoAvailability
-        if Self.runningPunkto != nil {
+        if link != nil || Self.runningPunkto != nil {
             next = .running
         } else if NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleIdentifier) != nil {
             next = .installed
@@ -138,23 +176,119 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
             getPunkto()
             return
         }
-        // Droppy's workspace service opens only http, https, mailto and file, so punkto:// goes
-        // through NSWorkspace, as the Thaw droplet does for thaw://. Punkto stays in the background.
-        // The link is handed to that copy: macOS may give a bare punkto:// link to another
-        // app that takes the scheme, such as a Punkto Debug build that isn't running.
+        open(request.url, with: punkto)
+    }
+
+    /// Droppy's workspace service opens only http, https, mailto and file, so punkto:// goes through
+    /// NSWorkspace. The link is handed to that copy: macOS may give a bare one to another build.
+    private func open(_ url: URL, with punkto: URL, playsFeedback: Bool = true) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
-        NSWorkspace.shared.open([request.url], withApplicationAt: punkto, configuration: configuration) { [weak self] _, error in
+        NSWorkspace.shared.open([url], withApplicationAt: punkto, configuration: configuration) { [weak self] _, error in
             Task { @MainActor [weak self] in
                 guard let host = self?.host else { return }
                 if let error {
-                    host.log.error("Could not open \(request.url.absoluteString): \(error.localizedDescription)")
+                    host.log.error("Could not open punkto://\(url.host ?? ""): \(error.localizedDescription)")
                     host.feedback.play(.failure)
-                } else {
+                } else if playsFeedback {
                     host.feedback.play(.tick)
                 }
             }
         }
+    }
+
+    // MARK: Hidden apps
+
+    /// Asks Punkto for the apps it hides. Only a running Punkto is asked: a list is no reason to start it.
+    func refreshItems() {
+        guard link != nil || Self.runningPunkto != nil else {
+            items = []
+            itemsStatus = .idle
+            pending = nil
+            return
+        }
+        guard let base = link?.callbackBase ?? host?.environment.dropletCallbackURL else { return }
+        let requestID = UUID().uuidString
+        pending = requestID
+        if items.isEmpty, itemsStatus != .noReply { itemsStatus = .loading }
+        ask("get-items", queryItems: [
+            URLQueryItem(name: "callback", value: base.appendingPathComponent("items").absoluteString),
+            URLQueryItem(name: "requestId", value: requestID),
+        ])
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: self?.link?.replyTimeout ?? Self.replyTimeout) } catch { return }
+            guard let self, self.pending == requestID else { return }
+            self.pending = nil
+            self.items = []
+            self.itemsStatus = .noReply
+        }
+    }
+
+    /// Opens the item the way a click in the Punkto Bar does.
+    func openItem(_ item: PunktoItem, closingTakeover: Bool = false) {
+        ask("open-item", queryItems: [URLQueryItem(name: "id", value: item.id)])
+        host?.feedback.play(.tick)
+        if closingTakeover { host?.notchSurface.dismissExpandedSurface(Self.surfaceID) }
+    }
+
+    /// Takes the notch over with the hidden apps, the way the Punkto Bar opens below the menu bar.
+    func showInNotch() {
+        refreshItems()
+        host?.notchSurface.presentExpandedSurface(
+            ExpandedSurfacePresentationRequest(surfaceID: Self.surfaceID, opensShelf: true)
+        )
+    }
+
+    /// The item's picture, as the Punkto Bar draws it: its app's icon, or the symbol of one of macOS's own items.
+    func icon(for item: PunktoItem) -> NSImage? {
+        if let symbol = item.symbol {
+            return NSImage(systemSymbolName: symbol, accessibilityDescription: item.name)
+        }
+        guard let bundleID = item.bundleId else { return nil }
+        if let icon = icons[bundleID] { return icon }
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: app.path)
+        icons[bundleID] = icon
+        return icon
+    }
+
+    private func ask(_ operation: String, queryItems: [URLQueryItem]) {
+        var components = URLComponents()
+        components.scheme = "punkto"
+        components.host = operation
+        components.queryItems = queryItems
+        guard let url = components.url else { return }
+        if let link {
+            link.open(url)
+        } else if let punkto = Self.runningPunkto?.bundleURL {
+            open(url, with: punkto, playsFeedback: false)
+        }
+    }
+
+    private struct ItemList: Decodable {
+        let items: [PunktoItem]
+    }
+
+    /// Punkto's reply: `droppy://droplet/punkto/items?data=<json>`. Untrusted input: only the
+    /// request this droplet made last is read, and only up to the bound.
+    func receive(_ request: DropletURLRequest) {
+        guard let payload = request.query["data"], payload.utf8.count <= Self.payloadLimit,
+              let root = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+              let requestID = root["requestId"] as? String, requestID == pending
+        else { return }
+        pending = nil
+        guard root["status"] as? String == "success",
+              let body = root["data"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: body),
+              let list = try? JSONDecoder().decode(ItemList.self, from: data)
+        else {
+            items = []
+            itemsStatus = .noReply
+            return
+        }
+        items = list.items
+        itemsStatus = .loaded
     }
 
     /// Opens Punkto's page, where it can be downloaded.
@@ -169,136 +303,6 @@ extension PunktoAvailability {
         case .notInstalled: "Not installed"
         case .installed: "Not running"
         case .running: "Running"
-        }
-    }
-}
-
-// MARK: - Shelf widget
-
-extension PunktoDroplet: ShelfWidgetProviding {
-    public var widgetDescriptors: [ShelfWidgetDescriptor] {
-        [
-            ShelfWidgetDescriptor(
-                id: "punkto",
-                title: "Punkto",
-                systemImage: PunktoDroplet.symbol,
-                layoutTraits: ShelfWidgetLayoutTraits(
-                    preferredSoloWidth: 380,
-                    preferredPairedWidth: 190,
-                    contentHeight: .fixed(PunktoWidget.cardHeight)
-                )
-            )
-        ]
-    }
-
-    public func makeWidgetView(_ id: ShelfWidgetID, context: ShelfWidgetContext) -> AnyView {
-        AnyView(PunktoWidget(droplet: self, context: context))
-    }
-
-    public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
-}
-
-/// One of Punkto's requests as a button on the shelf.
-private struct PunktoAction: Identifiable {
-    let request: PunktoRequest
-    let title: String
-    let symbol: String
-    let help: String
-
-    var id: String { request.rawValue }
-
-    /// The settings page's four, in its order.
-    static let all = [
-        PunktoAction(request: .show, title: "Show hidden apps", symbol: "eye", help: "Shows the apps Punkto hid"),
-        PunktoAction(request: .hide, title: "Hide them again", symbol: "eye.slash", help: "Hides the apps Punkto showed"),
-        PunktoAction(
-            request: .bar,
-            title: "Punkto Bar",
-            symbol: "menubar.rectangle",
-            help: "Opens or closes the bar that lists the hidden apps, when it's on in Punkto"
-        ),
-        PunktoAction(
-            request: .panel,
-            title: "Punkto's panel",
-            symbol: "slider.horizontal.3",
-            help: "Opens the panel where you choose what Punkto hides"
-        ),
-    ]
-}
-
-/// Punkto's requests as a grid of buttons, the Thaw droplet's shape: two columns alone on
-/// the shelf, and one column that scrolls beside another widget.
-private struct PunktoWidget: View {
-    static let spacing = DroppySpacing.sm
-
-    /// The card fits the rows it shows alone on the shelf.
-    static var cardHeight: CGFloat {
-        let rows = (PunktoAction.all.count + 1) / 2
-        let insets = ShelfWidgetContext(availableSize: .zero, surface: .builtInNotch).contentInsets
-        return CGFloat(rows) * DroppyWashSize.solo + CGFloat(rows - 1) * spacing + insets.top + insets.bottom
-    }
-
-    @ObservedObject var droplet: PunktoDroplet
-    let context: ShelfWidgetContext
-
-    /// White on the notch; the system's label colours where the host asks for adaptive text.
-    private var primaryText: Color {
-        context.usesAdaptiveForegrounds ? AdaptiveColors.primaryTextAuto : AdaptiveColors.notchSurfacePrimaryText
-    }
-
-    var body: some View {
-        Group {
-            if droplet.availability == .notInstalled {
-                notInstalled
-            } else {
-                actions
-            }
-        }
-        .padding(context.contentInsets)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { droplet.refreshAvailability() }
-    }
-
-    private var actions: some View {
-        let column = GridItem(.flexible(), spacing: Self.spacing)
-        return ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: context.isCompact ? [column] : [column, column], spacing: Self.spacing) {
-                ForEach(PunktoAction.all) { action in
-                    Button {
-                        droplet.send(action.request)
-                    } label: {
-                        HStack(spacing: DroppySpacing.sm) {
-                            Image(systemName: action.symbol)
-                            Text(action.title)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .buttonStyle(DroppyWashPillButtonStyle(
-                        height: context.isCompact ? DroppyWashSize.paired : DroppyWashSize.solo,
-                        tone: .neutral,
-                        fillsWidth: true,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    ))
-                    .help(action.help)
-                }
-            }
-        }
-        .scrollDisabled(!context.isCompact)
-    }
-
-    private var notInstalled: some View {
-        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
-            Text("Punkto is not installed")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(primaryText)
-            Spacer(minLength: 0)
-            Button("Get Punkto") { droplet.getPunkto() }
-                .buttonStyle(DroppyWashPillButtonStyle(
-                    height: context.washControlSize,
-                    tone: .accent(.accentColor),
-                    usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                ))
         }
     }
 }
@@ -353,9 +357,12 @@ private struct PunktoSettings: View {
                 DropletSettingsDivider()
                 DropletControlRow(
                     title: "Open",
-                    infoTip: "The Punkto Bar lists the hidden apps below the menu bar, when it's on in Punkto. The panel is where you choose what Punkto hides."
+                    infoTip: "The notch lists the hidden apps the way the Punkto Bar does below the menu bar, which needs it on in Punkto. The panel is where you choose what Punkto hides."
                 ) {
                     HStack(spacing: DroppySpacing.sm) {
+                        Button("Notch") { droplet.showInNotch() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         Button("Bar") { droplet.send(.bar) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -368,7 +375,7 @@ private struct PunktoSettings: View {
                 DropletSettingsDivider()
                 DropletControlRow(
                     title: "Keyboard shortcuts",
-                    infoTip: "Record them in Droppy's Settings, on the Shortcuts page: one shows or hides the hidden apps, one opens the Punkto Bar and one Punkto's panel."
+                    infoTip: "Record them in Droppy's Settings, on the Shortcuts page: one shows or hides the hidden apps, one lists them in the notch, one opens the Punkto Bar and one Punkto's panel."
                 ) {
                     DropletValuePill(text: "Droppy › Shortcuts")
                 }

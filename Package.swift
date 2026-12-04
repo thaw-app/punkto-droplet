@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "Punkto", type: .dynamic, targets: ["Punkto"])
     ],
     dependencies: [
-        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.22.0")
+        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.31.0")
     ],
     targets: [
         .target(
