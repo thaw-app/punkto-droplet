@@ -75,7 +75,7 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier == Self.bundleIdentifier else { return }
+                guard Self.isPunkto(app?.bundleIdentifier) else { return }
                 MainActor.assumeIsolated { self?.refreshAvailability() }
             })
         }
@@ -100,16 +100,24 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
         host = nil
     }
 
-    /// Punkto's own icon, while Punkto is installed.
-    var icon: NSImage? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleIdentifier)
-            .map { NSWorkspace.shared.icon(forFile: $0.path) }
+    /// True for Punkto and for another build of it, which appends one component, such as `.debug`.
+    nonisolated static func isPunkto(_ bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        if bundleIdentifier == Self.bundleIdentifier { return true }
+        guard bundleIdentifier.hasPrefix(Self.bundleIdentifier + ".") else { return false }
+        return !bundleIdentifier.dropFirst(Self.bundleIdentifier.count + 1).contains(".")
+    }
+
+    /// The running Punkto: the release build first, or else another build of it.
+    private static var runningPunkto: NSRunningApplication? {
+        let copies = NSWorkspace.shared.runningApplications.filter { isPunkto($0.bundleIdentifier) }
+        return copies.first { $0.bundleIdentifier == Self.bundleIdentifier } ?? copies.first
     }
 
     /// Reads whether Punkto is installed and running.
     public func refreshAvailability() {
         let next: PunktoAvailability
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier).isEmpty {
+        if Self.runningPunkto != nil {
             next = .running
         } else if NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleIdentifier) != nil {
             next = .installed
@@ -123,15 +131,20 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
     public func send(_ request: PunktoRequest) {
         guard host != nil else { return }
         refreshAvailability()
-        guard availability != .notInstalled else {
+        // The copy that is running, so a request never starts a second one, or else the installed one.
+        let punkto = Self.runningPunkto?.bundleURL
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleIdentifier)
+        guard let punkto else {
             getPunkto()
             return
         }
         // Droppy's workspace service opens only http, https, mailto and file, so punkto:// goes
         // through NSWorkspace, as the Thaw droplet does for thaw://. Punkto stays in the background.
+        // The link is handed to that copy: macOS may give a bare punkto:// link to another
+        // app that takes the scheme, such as a Punkto Debug build that isn't running.
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
-        NSWorkspace.shared.open(request.url, configuration: configuration) { [weak self] _, error in
+        NSWorkspace.shared.open([request.url], withApplicationAt: punkto, configuration: configuration) { [weak self] _, error in
             Task { @MainActor [weak self] in
                 guard let host = self?.host else { return }
                 if let error {
@@ -151,14 +164,6 @@ public final class PunktoDroplet: NSObject, ObservableObject, Droplet {
 }
 
 extension PunktoAvailability {
-    var status: String {
-        switch self {
-        case .notInstalled: "Punkto is not installed"
-        case .installed: "Punkto opens when you use it"
-        case .running: "Punkto is running"
-        }
-    }
-
     var pill: String {
         switch self {
         case .notInstalled: "Not installed"
@@ -180,7 +185,7 @@ extension PunktoDroplet: ShelfWidgetProviding {
                 layoutTraits: ShelfWidgetLayoutTraits(
                     preferredSoloWidth: 380,
                     preferredPairedWidth: 190,
-                    contentHeight: .fixed(96)
+                    contentHeight: .fixed(PunktoWidget.cardHeight)
                 )
             )
         ]
@@ -193,9 +198,46 @@ extension PunktoDroplet: ShelfWidgetProviding {
     public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
 }
 
-/// A header, Punkto's status and its requests. Paired, the header carries one
-/// button that toggles.
+/// One of Punkto's requests as a button on the shelf.
+private struct PunktoAction: Identifiable {
+    let request: PunktoRequest
+    let title: String
+    let symbol: String
+    let help: String
+
+    var id: String { request.rawValue }
+
+    /// The settings page's four, in its order.
+    static let all = [
+        PunktoAction(request: .show, title: "Show hidden apps", symbol: "eye", help: "Shows the apps Punkto hid"),
+        PunktoAction(request: .hide, title: "Hide them again", symbol: "eye.slash", help: "Hides the apps Punkto showed"),
+        PunktoAction(
+            request: .bar,
+            title: "Punkto Bar",
+            symbol: "menubar.rectangle",
+            help: "Opens or closes the bar that lists the hidden apps, when it's on in Punkto"
+        ),
+        PunktoAction(
+            request: .panel,
+            title: "Punkto's panel",
+            symbol: "slider.horizontal.3",
+            help: "Opens the panel where you choose what Punkto hides"
+        ),
+    ]
+}
+
+/// Punkto's requests as a grid of buttons, the Thaw droplet's shape: two columns alone on
+/// the shelf, and one column that scrolls beside another widget.
 private struct PunktoWidget: View {
+    static let spacing = DroppySpacing.sm
+
+    /// The card fits the rows it shows alone on the shelf.
+    static var cardHeight: CGFloat {
+        let rows = (PunktoAction.all.count + 1) / 2
+        let insets = ShelfWidgetContext(availableSize: .zero, surface: .builtInNotch).contentInsets
+        return CGFloat(rows) * DroppyWashSize.solo + CGFloat(rows - 1) * spacing + insets.top + insets.bottom
+    }
+
     @ObservedObject var droplet: PunktoDroplet
     let context: ShelfWidgetContext
 
@@ -204,86 +246,60 @@ private struct PunktoWidget: View {
         context.usesAdaptiveForegrounds ? AdaptiveColors.primaryTextAuto : AdaptiveColors.notchSurfacePrimaryText
     }
 
-    private var secondaryText: Color {
-        context.usesAdaptiveForegrounds ? AdaptiveColors.secondaryTextAuto : AdaptiveColors.notchSurfaceSecondaryText
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
-            HStack(spacing: DroppySpacing.xsm) {
-                if let icon = droplet.icon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .frame(width: 16, height: 16)
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: PunktoDroplet.symbol)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                Text("Punkto")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer(minLength: 0)
-                if context.isCompact, droplet.availability != .notInstalled {
-                    Button {
-                        droplet.send(.toggle)
-                    } label: {
-                        Image(systemName: "eye")
-                    }
-                    .buttonStyle(DroppyWashCircleButtonStyle(
-                        diameter: context.headerWashControlSize,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    ))
-                    .help("Show or hide the hidden apps")
-                    .accessibilityLabel("Show or hide the hidden apps")
-                }
-            }
-            .foregroundStyle(secondaryText)
-
-            Text(droplet.availability.status)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(primaryText)
-                .lineLimit(2)
-
-            Spacer(minLength: 0)
-
+        Group {
             if droplet.availability == .notInstalled {
-                Button("Get Punkto") { droplet.getPunkto() }
-                    .buttonStyle(DroppyWashPillButtonStyle(
-                        height: context.washControlSize,
-                        tone: .accent(.accentColor),
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    ))
-            } else if !context.isCompact {
-                HStack(spacing: DroppySpacing.sm) {
-                    Button("Show hidden apps") { droplet.send(.show) }
-                        .buttonStyle(DroppyWashPillButtonStyle(
-                            height: context.washControlSize,
-                            tone: .accent(.accentColor),
-                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                        ))
-                    Button("Hide them") { droplet.send(.hide) }
-                        .buttonStyle(DroppyWashPillButtonStyle(
-                            height: context.washControlSize,
-                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                        ))
-                    Spacer(minLength: 0)
-                    Button {
-                        droplet.send(.panel)
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .buttonStyle(DroppyWashCircleButtonStyle(
-                        diameter: context.washControlSize,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    ))
-                    .help("Open Punkto's panel")
-                    .accessibilityLabel("Open Punkto's panel")
-                }
+                notInstalled
+            } else {
+                actions
             }
         }
         .padding(context.contentInsets)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { droplet.refreshAvailability() }
+    }
+
+    private var actions: some View {
+        let column = GridItem(.flexible(), spacing: Self.spacing)
+        return ScrollView(.vertical, showsIndicators: false) {
+            LazyVGrid(columns: context.isCompact ? [column] : [column, column], spacing: Self.spacing) {
+                ForEach(PunktoAction.all) { action in
+                    Button {
+                        droplet.send(action.request)
+                    } label: {
+                        HStack(spacing: DroppySpacing.sm) {
+                            Image(systemName: action.symbol)
+                            Text(action.title)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .buttonStyle(DroppyWashPillButtonStyle(
+                        height: context.isCompact ? DroppyWashSize.paired : DroppyWashSize.solo,
+                        tone: .neutral,
+                        fillsWidth: true,
+                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                    ))
+                    .help(action.help)
+                }
+            }
+        }
+        .scrollDisabled(!context.isCompact)
+    }
+
+    private var notInstalled: some View {
+        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
+            Text("Punkto is not installed")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(primaryText)
+            Spacer(minLength: 0)
+            Button("Get Punkto") { droplet.getPunkto() }
+                .buttonStyle(DroppyWashPillButtonStyle(
+                    height: context.washControlSize,
+                    tone: .accent(.accentColor),
+                    usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                ))
+        }
     }
 }
 
